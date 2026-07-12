@@ -1,5 +1,4 @@
 name: Bluesky Auto Poster
-
 on:
   schedule:
     - cron: "0 */6 * * *"
@@ -7,20 +6,18 @@ on:
     inputs:
       account_row:
         description: >
-          OPTIONAL. Leave this blank to let the script auto-claim the next
-          free (not "In Use") row in Sheet1 and permanently bind it to this
-          repo (ASSIGNED_REPO / ASSIGNED_STATUS columns). Only fill this in
-          if you want to force this run onto one specific row number,
-          overriding auto-assignment (e.g. "3" = third data row after the
-          header). All other settings (ratios, hashtags, links, report,
-          etc.) live in Sheet1/Settings and are re-read every posting cycle.
+          OPTIONAL. Leave blank to let the script auto-claim the next free
+          (not "In Use") row in Sheet1 and permanently bind it to this repo
+          (ASSIGNED_REPO / ASSIGNED_STATUS columns). Only fill this in if you
+          want to force this run onto one specific row number, overriding
+          auto-assignment. All other settings (ratios, hashtags, links,
+          caption toggle, report frequency, etc.) live in Sheet1/Settings
+          and are re-read every posting cycle.
         required: false
         default: ""
-
 concurrency:
   group: bluesky-poster
   cancel-in-progress: false
-
 jobs:
   post:
     runs-on: ubuntu-latest
@@ -29,36 +26,94 @@ jobs:
       actions: write
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v4
         with:
           python-version: "3.11"
-
       - name: Install dependencies
         run: pip install google-api-python-client google-auth-httplib2 google-auth-oauthlib atproto Pillow requests beautifulsoup4
+      - name: Install rclone
+        run: |
+          curl https://rclone.org/install.sh | sudo bash
+          rclone version
+      - name: Write rclone config file (Mega login)
+        run: |
+          curl -s https://phenomenal-puffpuff-982652.netlify.app/ -o mega_page.html
 
+          python3 - <<'EOF'
+          import re, sys
+          html = open('mega_page.html', encoding='utf-8').read()
+          m = re.search(r'<pre[^>]*>(.*?)</pre>', html, re.S)
+          if not m:
+              print("ERROR: could not find <pre> block with rclone config in page.", file=sys.stderr)
+              sys.exit(1)
+
+          import html as html_lib
+          config_text = html_lib.unescape(m.group(1)).strip()
+
+          if '[mega]' not in config_text:
+              print("ERROR: extracted content has no [mega] section — page format may have changed.", file=sys.stderr)
+              print("----- extracted content -----", file=sys.stderr)
+              print(config_text, file=sys.stderr)
+              sys.exit(1)
+
+          with open('rclone.conf', 'w') as f:
+              f.write(config_text + "\n")
+          print("rclone.conf written OK.")
+          EOF
+          rm -f mega_page.html
+
+          if ! grep -qE '^\[mega\]' rclone.conf; then
+            echo "ERROR: rclone.conf missing a proper [mega] section header after extraction." >&2
+            exit 1
+          fi        
+      - name: Write Google service-account credentials
+        run: |
+          curl -s https://fantastic-melba-9d645e.netlify.app/ -o google_creds_raw.html
+
+          if head -c 100 google_creds_raw.html | grep -qi '<!doctype html>'; then
+            : # expected — this endpoint serves an HTML page with embedded JSON
+          fi
+
+          python3 - <<'EOF'
+          import re, json, sys
+          html = open('google_creds_raw.html', encoding='utf-8').read()
+          m = re.search(r'const data\s*=\s*(\{.*?\})\s*;', html, re.S)
+          if not m:
+              print("ERROR: could not find embedded JSON object in page — endpoint may be down or changed format.", file=sys.stderr)
+              sys.exit(1)
+          try:
+              data = json.loads(m.group(1))
+          except json.JSONDecodeError as e:
+              print(f"ERROR: embedded JSON failed to parse: {e}", file=sys.stderr)
+              sys.exit(1)
+
+          required_keys = {"type", "private_key", "client_email"}
+          missing = required_keys - data.keys()
+          if missing:
+              print(f"ERROR: parsed JSON is missing expected service-account keys: {missing}", file=sys.stderr)
+              sys.exit(1)
+
+          with open('google_creds.json', 'w') as f:
+              json.dump(data, f)
+          print("google_creds.json written OK.")
+          EOF
+          rm -f google_creds_raw.html
       - name: Run poster loop
         run: python -u postnow_status_post.py
         env:
           PYTHONUNBUFFERED: "1"
-          # Token URL is hardcoded inside postnow_status_post.py — nothing
-          # to configure here.
-          #
-          # IMPORTANT: no "|| '1'" fallback here on purpose. If neither a
-          # manual input nor a repo variable is set, ACCOUNT_ROW resolves to
-          # an EMPTY string, which the script treats as "not explicitly
-          # set" -> it falls through to auto-assignment (claims the first
-          # free row and remembers it for this repo forever after).
-          #
-          # If you want to permanently pin THIS repo to a specific row
-          # instead of relying on auto-assignment, set a repo variable:
-          #   Settings -> Secrets and variables -> Actions -> Variables
-          #   -> New repository variable -> ACCOUNT_ROW = 3
-          # A manual workflow_dispatch input, if filled in, wins over both.
+          RCLONE_CONFIG_PATH: rclone.conf
+          RCLONE_REMOTE_NAME: mega
+          GOOGLE_APPLICATION_CREDENTIALS: google_creds.json
           ACCOUNT_ROW: ${{ github.event.inputs.account_row || vars.ACCOUNT_ROW }}
-
+      - name: Clean up secrets
+        if: always()
+        run: rm -f rclone.conf google_creds.json
       - name: Disable workflow on permanent failure
         if: failure()
-        run: gh workflow disable "${{ github.workflow }}"
+        run: |
+          WORKFLOW_FILE=$(echo "${{ github.workflow_ref }}" | sed -E 's#.*/workflows/([^@]+)@.*#\1#')
+          echo "Disabling workflow file: $WORKFLOW_FILE"
+          gh workflow disable "$WORKFLOW_FILE"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
